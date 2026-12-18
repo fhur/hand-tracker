@@ -44,24 +44,36 @@ pyautogui abort.
 | Index and middle up, ring and pinky curled | Scroll: the cursor freezes and moving your hand up or down scrolls |
 | Pinch with both hands, then spread or close them | Zoom (Ctrl + scroll, or `--zoom-key command` on macOS) |
 
-Only the inner part of the camera frame (the grey rectangle) maps to the screen,
-so you can reach the edges without your hand leaving the frame. Cursor motion
-goes through a One Euro filter: still hands are smoothed heavily so the cursor
-doesn't jitter, fast moves are barely smoothed so they don't lag.
+## Calibrating
 
-## Tuning
+A second window, **hand mouse controls**, has sliders you can drag while it runs.
+Keys work in either window. Your settings are saved when you quit
+(`~/.config/hand-tracker/hand_mouse.json`) and loaded next time; `--reset` starts
+from the defaults.
 
-The preview shows the live pinch distance and flick speed, so you can see what
-your hand produces and adjust:
+| Slider / key | What it does |
+| --- | --- |
+| **sensitivity** (`+` / `-`) | How far the cursor goes per hand movement. In absolute mode only the white rectangle in the preview maps to the screen, and higher sensitivity shrinks it. |
+| **C** | Re-center the rectangle on where your hand is now (press with no hand visible to reset to the middle). |
+| **trackpad** (`T`) | 0 = absolute: hand position is cursor position. 1 = trackpad: hand *motion* nudges the cursor, like a laptop trackpad, so you can lift-and-reposition by hiding your hand. |
+| **accel** | Trackpad mode only: extra gain for fast moves, so slow moves stay precise and quick swipes cross the screen. 0 = none. |
+| **smoothing** | Higher = steadier cursor when your hand is still, but more lag. Raise it if a high sensitivity makes the cursor jittery. |
+| **speed response** | How quickly smoothing drops away when you move fast. Higher = less lag on fast moves. |
+| **pinch** | How close thumb and index must be to click (the preview shows your live pinch value). |
+| **flick** | How fast an index flick must be to double click; 0 turns it off. |
+
+A good way to calibrate: start in absolute mode, raise sensitivity until you can
+reach every screen edge with a comfortable hand movement, press C to center it,
+then raise smoothing until the cursor stops shaking when you hold still. If
+absolute mode never feels right, try trackpad mode with accel around 1 to 2.
+
+The same settings can be given on the command line:
 
 ```sh
 uv run prototype/hand_mouse.py --help
-uv run prototype/hand_mouse.py --pinch-on 0.25 --pinch-off 0.4   # pinch must be tighter
-uv run prototype/hand_mouse.py --flick-speed 8                    # flick must be faster
-uv run prototype/hand_mouse.py --flick-speed 0                    # no flick double click
-uv run prototype/hand_mouse.py --smoothing 0.5                    # smoother, more lag
-uv run prototype/hand_mouse.py --margin 0.25                      # smaller hand area
-uv run prototype/hand_mouse.py --camera 1                         # another webcam
+uv run prototype/hand_mouse.py --sensitivity 3 --smoothing 0.5 --pinch-on 0.25
+uv run prototype/hand_mouse.py --camera 1      # another webcam
+uv run prototype/hand_mouse.py --reset         # ignore saved settings
 ```
 
 ## Platform notes
@@ -74,8 +86,8 @@ uv run prototype/hand_mouse.py --camera 1                         # another webc
   and reopen it. Use `--zoom-key command` for zoom in most apps.
 - **Model download**: it uses certifi's certificates (python.org Python on macOS
   has none by default) and falls back to `curl`.
-- **Linux**: pyautogui needs an X11 session; it can't move the mouse under
-  Wayland.
+- **Linux**: pyautogui needs an X11 session (it can't move the mouse under
+  Wayland) and tkinter (`sudo apt install python3-tk`).
 - **Windows**: should work as is.
 
 ## What this tells us for the trained model

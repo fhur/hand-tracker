@@ -22,6 +22,13 @@ and pyautogui drives the real mouse. Gestures:
 
 Keys in the preview window (click it first so it has focus): SPACE turns mouse
 control on or off (it starts OFF, shown by a red border), Q or ESC quits.
+
+Live tuning: the sliders in the "hand mouse controls" window, or keys (in either window)
+  + / -    more / less cursor sensitivity (smaller / bigger hand area)
+  C        re-center the hand area on where your hand is now (no hand: reset)
+  T        switch between absolute mode (hand position = cursor position) and
+           trackpad mode (hand motion nudges the cursor, with acceleration)
+Settings are saved on quit and reloaded next time.
 pyautogui's fail-safe stays on: slam the cursor into a screen corner to abort.
 
 Run it with:  uv run prototype/hand_mouse.py
@@ -31,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import math
 import os
 import shutil
@@ -53,6 +61,9 @@ MODEL_URL = (
     "hand_landmarker/float16/latest/hand_landmarker.task"
 )
 MODEL_PATH = Path.home() / ".cache" / "hand-tracker" / "hand_landmarker.task"
+SETTINGS_PATH = Path.home() / ".config" / "hand-tracker" / "hand_mouse.json"
+WINDOW = "hand mouse"
+CONTROLS = "hand mouse controls"
 
 # MediaPipe hand landmark indices.
 WRIST = 0
@@ -302,7 +313,9 @@ class PyAutoGuiMouse:
 # --------------------------------------------------------------------------- #
 @dataclass
 class Config:
-    margin: float = 0.15  # ignore this fraction of the frame on each side
+    sensitivity: float = 2.5  # cursor gain: the hand area is 1/sensitivity of the frame
+    center_x: float = 0.5  # center of the hand area, in frame coordinates (0..1)
+    center_y: float = 0.5
     pinch_on: float = 0.30  # thumb-index distance, in hand sizes, to press
     pinch_off: float = 0.45  # ...and to release
     flick_speed: float = 6.0  # index tip speed (hand sizes / second) that counts as a flick
@@ -310,7 +323,49 @@ class Config:
     scroll_gain: float = 40.0  # scroll clicks per hand size of vertical movement
     zoom_gain: float = 30.0  # zoom clicks per unit of change in the distance between hands
     min_cutoff: float = 1.0  # One Euro filter: smoothing at rest (lower = smoother)
-    beta: float = 0.02  # One Euro filter: how quickly smoothing drops with speed
+    beta: float = 0.05  # One Euro filter: how quickly smoothing drops with speed
+    trackpad: bool = False  # False: hand position = cursor position; True: hand moves nudge it
+    acceleration: float = 1.0  # trackpad mode: extra gain for fast moves (0 = none)
+
+    # Settings the user tunes live and that are saved between runs.
+    SAVED = (
+        "sensitivity",
+        "center_x",
+        "center_y",
+        "pinch_on",
+        "flick_speed",
+        "min_cutoff",
+        "beta",
+        "trackpad",
+        "acceleration",
+    )
+
+    def area(self) -> tuple[float, float, float, float]:
+        """The part of the frame that maps to the whole screen: (x0, y0, x1, y1)."""
+        half = 0.5 / max(self.sensitivity, 1.0)
+        cx = min(max(self.center_x, half), 1 - half)
+        cy = min(max(self.center_y, half), 1 - half)
+        return cx - half, cy - half, cx + half, cy + half
+
+    def load(self, path: Path = SETTINGS_PATH) -> None:
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return
+        for k in self.SAVED:
+            v = data.get(k)
+            if isinstance(v, bool) and k == "trackpad":
+                self.trackpad = v
+            elif isinstance(v, int | float) and not isinstance(v, bool):
+                setattr(self, k, float(v))
+        self.pinch_off = self.pinch_on + 0.15
+
+    def save(self, path: Path = SETTINGS_PATH) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = {k: getattr(self, k) for k in self.SAVED}
+        if math.isinf(data["flick_speed"]):
+            data["flick_speed"] = 0.0
+        path.write_text(json.dumps(data, indent=2) + "\n")
 
 
 @dataclass
@@ -335,13 +390,46 @@ class GestureController:
         self.scroll_rest = 0.0
         self.zoom_anchor: float | None = None
         self.zoom_rest = 0.0
+        self._trackpad = self.cfg.trackpad
+        self.prev_pos: tuple[float, np.ndarray] | None = None  # trackpad mode: last hand pos
+        self.speed = 0.0  # filtered hand speed, screen pixels per second (before gain)
 
     # -- helpers ------------------------------------------------------------ #
+    def apply_config(self) -> None:
+        """Pick up settings changed while running (sliders, keys)."""
+        self.filter.min_cutoff = self.cfg.min_cutoff
+        self.filter.beta = self.cfg.beta
+        if self.cfg.trackpad != self._trackpad:
+            self._trackpad = self.cfg.trackpad
+            self.prev_pos = None
+        for h in (self.pinch, self.middle_pinch):
+            h.on, h.off = self.cfg.pinch_on, self.cfg.pinch_off
+
     def _to_screen(self, p: np.ndarray) -> np.ndarray:
-        m = self.cfg.margin
-        x = np.clip((p[0] - m) / (1 - 2 * m), 0, 1) * (self.screen_w - 1)
-        y = np.clip((p[1] - m) / (1 - 2 * m), 0, 1) * (self.screen_h - 1)
+        x0, y0, x1, y1 = self.cfg.area()
+        x = np.clip((p[0] - x0) / (x1 - x0), 0, 1) * (self.screen_w - 1)
+        y = np.clip((p[1] - y0) / (y1 - y0), 0, 1) * (self.screen_h - 1)
         return np.array([x, y])
+
+    def _move_cursor(self, p: np.ndarray, t: float) -> tuple[int, int]:
+        """Smooth the hand position, then map it to the screen (absolute or trackpad)."""
+        size = np.array([self.screen_w, self.screen_h], dtype=float)
+        f = self.filter(p * size, t)  # smoothed hand position, in "screen pixels" of the frame
+        if not self.cfg.trackpad:
+            x, y = self._to_screen(f / size)
+            return int(x), int(y)
+        # Trackpad: move by the hand's motion, with more gain the faster it moves, so
+        # slow moves stay precise and quick flicks cross the screen.
+        if self.prev_pos is None:
+            self.prev_pos = (t, f.copy())
+            return self.cursor
+        t0, f0 = self.prev_pos
+        self.prev_pos = (t, f.copy())
+        delta = f - f0
+        self.speed = float(np.linalg.norm(delta)) / max(t - t0, 1e-3)
+        boost = 1 + self.cfg.acceleration * min(self.speed / 1000, 3)
+        x, y = np.array(self.cursor, dtype=float) + delta * self.cfg.sensitivity * boost
+        return int(np.clip(x, 0, self.screen_w - 1)), int(np.clip(y, 0, self.screen_h - 1))
 
     def _release(self) -> None:
         if self.button_down:
@@ -365,6 +453,7 @@ class GestureController:
         if not hands:
             self._release()
             self.filter.reset()
+            self.prev_pos = None
             self.prev_tip = None
             self.scroll_anchor = self.zoom_anchor = None
             self.mode = "no hand"
@@ -407,13 +496,12 @@ class GestureController:
             self.scroll_anchor = y
             self.mode = "scroll"
             self.prev_tip = None
+            self.prev_pos = None
             return self.mode
         self.scroll_anchor = None
 
         # Cursor.
-        target = self._to_screen(hand.pinch_point)
-        x, y = self.filter(target, t)
-        self.cursor = (int(x), int(y))
+        self.cursor = self._move_cursor(hand.pinch_point, t)
         self.history.append((t, self.cursor))
         if self.enabled:
             self.mouse.move(*self.cursor)
@@ -527,9 +615,106 @@ def detect(landmarker, rgb: np.ndarray, timestamp_ms: int) -> list[Hand]:
     return hands
 
 
+# --------------------------------------------------------------------------- #
+# Live controls: sliders in the preview window, plus keys
+# --------------------------------------------------------------------------- #
+# name, max, config -> slider position, slider position -> config
+SLIDERS = [
+    (
+        "sensitivity x10",
+        60,
+        lambda c: round(c.sensitivity * 10),
+        lambda c, v: setattr(c, "sensitivity", max(v, 10) / 10),
+    ),
+    (
+        "smoothing",
+        100,
+        lambda c: round(100 * (1 - (c.min_cutoff - 0.1) / 3)),
+        lambda c, v: setattr(c, "min_cutoff", 0.1 + 3 * (1 - v / 100)),
+    ),
+    (
+        "speed response",
+        100,
+        lambda c: round(c.beta * 1000),
+        lambda c, v: setattr(c, "beta", v / 1000),
+    ),
+    (
+        "trackpad (0/1)",
+        1,
+        lambda c: int(c.trackpad),
+        lambda c, v: setattr(c, "trackpad", bool(v)),
+    ),
+    (
+        "accel x10",
+        40,
+        lambda c: round(c.acceleration * 10),
+        lambda c, v: setattr(c, "acceleration", v / 10),
+    ),
+    (
+        "pinch x100",
+        60,
+        lambda c: round(c.pinch_on * 100),
+        lambda c, v: (
+            setattr(c, "pinch_on", max(v, 10) / 100),
+            setattr(c, "pinch_off", max(v, 10) / 100 + 0.15),
+        ),
+    ),
+    (
+        "flick (0 off)",
+        20,
+        lambda c: 0 if math.isinf(c.flick_speed) else round(c.flick_speed),
+        lambda c, v: setattr(c, "flick_speed", float(v) if v > 0 else math.inf),
+    ),
+]
+
+
+def create_sliders(cfg: Config) -> None:
+    # A window of its own, so a tall camera image never pushes the sliders off screen.
+    cv2.namedWindow(CONTROLS, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(CONTROLS, 500, 40 * (len(SLIDERS) + 1))
+    cv2.moveWindow(CONTROLS, 20, 20)
+    cv2.namedWindow(WINDOW)
+    cv2.moveWindow(WINDOW, 540, 20)
+    help_img = np.zeros((40, 500, 3), np.uint8)
+    cv2.putText(
+        help_img, "SPACE on/off  +/- sens  C center  T trackpad  Q quit", (8, 26),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,
+    )  # fmt: skip
+    cv2.imshow(CONTROLS, help_img)
+    for name, top, get, _ in SLIDERS:
+        cv2.createTrackbar(name, CONTROLS, min(max(get(cfg), 0), top), top, lambda _v: None)
+
+
+def read_sliders(cfg: Config) -> None:
+    for name, _, get, put in SLIDERS:
+        v = cv2.getTrackbarPos(name, CONTROLS)
+        if v >= 0 and v != get(cfg):
+            put(cfg, v)
+
+
+def handle_key(key: int, ctl: GestureController, hands: list[Hand]) -> None:
+    cfg = ctl.cfg
+    if key in (ord("+"), ord("=")):
+        cfg.sensitivity = min(cfg.sensitivity + 0.25, 6.0)
+    elif key in (ord("-"), ord("_")):
+        cfg.sensitivity = max(cfg.sensitivity - 0.25, 1.0)
+    elif key in (ord("t"), ord("T")):
+        cfg.trackpad = not cfg.trackpad
+        cv2.setTrackbarPos("trackpad (0/1)", CONTROLS, int(cfg.trackpad))
+    elif key in (ord("c"), ord("C")):
+        if hands:
+            hand = next((h for h in hands if h.label == "Right"), hands[0])
+            cfg.center_x, cfg.center_y = (float(v) for v in hand.pinch_point)
+        else:
+            cfg.center_x = cfg.center_y = 0.5
+        ctl.filter.reset()
+    else:
+        return
+    cv2.setTrackbarPos("sensitivity x10", CONTROLS, round(cfg.sensitivity * 10))
+
+
 def draw(frame: np.ndarray, hands: list[Hand], ctl: GestureController, fps: float) -> None:
     h, w = frame.shape[:2]
-    m = ctl.cfg.margin
     stuck = getattr(ctl.mouse, "stuck", False)
     if not ctl.enabled:
         border, banner = (0, 0, 255), "MOUSE CONTROL OFF - press SPACE"
@@ -544,9 +729,8 @@ def draw(frame: np.ndarray, hands: list[Hand], ctl: GestureController, fps: floa
     bx, by = (w - tw) // 2, h - 30
     cv2.rectangle(frame, (bx - 10, by - th - 10), (bx + tw + 10, by + 10), border, -1)
     cv2.putText(frame, banner, (bx, by), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 2)
-    cv2.rectangle(
-        frame, (int(m * w), int(m * h)), (int((1 - m) * w), int((1 - m) * h)), (80, 80, 80), 1
-    )
+    x0, y0, x1, y1 = ctl.cfg.area()
+    cv2.rectangle(frame, (int(x0 * w), int(y0 * h)), (int(x1 * w), int(y1 * h)), (255, 255, 255), 1)
     for hand in hands:
         px = (hand.pts * [w, h]).astype(int)
         for a, b in HAND_CONNECTIONS:
@@ -556,14 +740,21 @@ def draw(frame: np.ndarray, hands: list[Hand], ctl: GestureController, fps: floa
         pp = (hand.pinch_point * [w, h]).astype(int)
         color = (0, 0, 255) if ctl.button_down else (255, 128, 0)
         cv2.circle(frame, tuple(pp), 8, color, 2)
+    cfg = ctl.cfg
     lines = [
+        (
+            f"trackpad  sens {cfg.sensitivity:.2f}  accel {cfg.acceleration:.1f}  "
+            f"speed {ctl.speed:.0f}px/s  (T: absolute)"
+            if cfg.trackpad
+            else f"absolute  sens {cfg.sensitivity:.2f}  (+/-, C re-center, T: trackpad)"
+        ),
         f"mode: {ctl.mode}",
         f"flick speed: {ctl.flick_speed:+.1f} (fires > {ctl.cfg.flick_speed})",
         f"fps: {fps:.0f}",
     ]
     if hands:
         lines.insert(
-            1, f"pinch: {hands[0].dist(THUMB_TIP, INDEX_TIP):.2f} (press < {ctl.cfg.pinch_on})"
+            2, f"pinch: {hands[0].dist(THUMB_TIP, INDEX_TIP):.2f} (press < {ctl.cfg.pinch_on})"
         )
     for i, text in enumerate(lines):
         cv2.putText(frame, text, (10, 25 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
@@ -581,18 +772,20 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--height", type=int, default=720)
     p.add_argument(
-        "--margin", type=float, default=d.margin, help="frame border to ignore, 0 to 0.4"
+        "--sensitivity",
+        type=float,
+        help=f"cursor gain, 1 to 6 (default {d.sensitivity}); higher = less hand movement",
     )
-    p.add_argument("--pinch-on", type=float, default=d.pinch_on)
-    p.add_argument("--pinch-off", type=float, default=d.pinch_off)
+    p.add_argument("--pinch-on", type=float, help=f"default {d.pinch_on}")
     p.add_argument(
-        "--flick-speed", type=float, default=d.flick_speed, help="0 disables flick double click"
+        "--flick-speed", type=float, help=f"default {d.flick_speed}; 0 disables flick double click"
     )
     p.add_argument("--scroll-gain", type=float, default=d.scroll_gain)
     p.add_argument("--zoom-gain", type=float, default=d.zoom_gain)
     p.add_argument(
-        "--smoothing", type=float, default=d.min_cutoff, help="lower = smoother but laggier"
+        "--smoothing", type=float, help=f"default {d.min_cutoff}; lower = smoother but laggier"
     )
+    p.add_argument("--reset", action="store_true", help="ignore saved settings")
     p.add_argument(
         "--zoom-key",
         default="ctrl",
@@ -604,15 +797,19 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    cfg = Config(
-        margin=args.margin,
-        pinch_on=args.pinch_on,
-        pinch_off=args.pinch_off,
-        flick_speed=args.flick_speed if args.flick_speed > 0 else math.inf,
-        scroll_gain=args.scroll_gain,
-        zoom_gain=args.zoom_gain,
-        min_cutoff=args.smoothing,
-    )
+    cfg = Config(scroll_gain=args.scroll_gain, zoom_gain=args.zoom_gain)
+    if not args.reset:
+        cfg.load()
+    if args.sensitivity is not None:
+        cfg.sensitivity = args.sensitivity
+    if args.pinch_on is not None:
+        cfg.pinch_on, cfg.pinch_off = args.pinch_on, args.pinch_on + 0.15
+    if args.flick_speed is not None:
+        cfg.flick_speed = args.flick_speed
+    if args.smoothing is not None:
+        cfg.min_cutoff = args.smoothing
+    if cfg.flick_speed <= 0:
+        cfg.flick_speed = math.inf
     check_mouse_permission()
     ctl = GestureController(PyAutoGuiMouse(args.zoom_key), cfg, enabled=args.enabled)
 
@@ -623,6 +820,7 @@ def main() -> None:
         raise SystemExit(f"Could not open camera {args.camera}")
 
     landmarker = make_landmarker()
+    create_sliders(cfg)
     print(
         "Mouse control is OFF. Click the preview window, then press SPACE to turn it on "
         "(SPACE again to turn it off, Q to quit)."
@@ -644,20 +842,25 @@ def main() -> None:
             ts = max(int((now - t0) * 1000), last_ts + 1)  # VIDEO mode needs increasing timestamps
             last_ts = ts
             hands = detect(landmarker, cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), ts)
+            read_sliders(cfg)
+            ctl.apply_config()
             ctl.update(hands, now)
 
             fps = 0.9 * fps + 0.1 / max(now - prev, 1e-3)
             prev = now
             draw(frame, hands, ctl, fps)
-            cv2.imshow("hand mouse", frame)
+            cv2.imshow(WINDOW, frame)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
             if key == ord(" "):
                 ctl.set_enabled(not ctl.enabled)
                 print(f"Mouse control {'ON' if ctl.enabled else 'OFF'}")
+            handle_key(key, ctl, hands)
     finally:
         ctl.set_enabled(False)
+        cfg.save()
+        print(f"Settings saved to {SETTINGS_PATH} (run with --reset to ignore them).")
         landmarker.close()
         cap.release()
         cv2.destroyAllWindows()
