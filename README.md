@@ -24,7 +24,6 @@ src/hand_tracker/
   train.py    # training loop, CLI entry point `hand-tracker-train`
 tests/        # pytest tests
 prototype/    # standalone webcam hand mouse, no training (see prototype/README.md)
-Dockerfile    # reproducible image built from uv.lock
 ```
 
 ## Development
@@ -39,17 +38,6 @@ uv run hand-tracker-train --epochs 5   # train on synthetic data, writes checkpo
 ```
 
 Add dependencies with `uv add <package>` (or `uv add --dev <package>`) so `uv.lock` stays in sync.
-
-## Docker
-
-The image installs exactly what `uv.lock` pins (`uv sync --locked`).
-
-```bash
-docker build -t hand-tracker .
-docker run --rm -v "$PWD/checkpoints:/app/checkpoints" hand-tracker
-# GPU (Linux + NVIDIA Container Toolkit):
-docker run --rm --gpus all -v "$PWD/checkpoints:/app/checkpoints" hand-tracker
-```
 
 ## Status
 

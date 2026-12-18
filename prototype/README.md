@@ -4,8 +4,7 @@ A single script that turns your webcam into a mouse, to try the whole idea out
 before training anything. OpenCV reads the camera, MediaPipe's pretrained hand
 landmarker finds 21 points per hand, and pyautogui moves the real cursor.
 
-It needs a real webcam and a real display, so run it on your own machine, not in
-Docker.
+It needs a real webcam and a real display, so run it on your own machine.
 
 ## Run it
 
