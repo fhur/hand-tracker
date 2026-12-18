@@ -23,6 +23,7 @@ src/hand_tracker/
   model.py    # GestureClassifier: landmarks -> gesture logits
   train.py    # training loop, CLI entry point `hand-tracker-train`
 tests/        # pytest tests
+prototype/    # standalone webcam hand mouse, no training (see prototype/README.md)
 Dockerfile    # reproducible image built from uv.lock
 ```
 
@@ -53,3 +54,7 @@ docker run --rm --gpus all -v "$PWD/checkpoints:/app/checkpoints" hand-tracker
 ## Status
 
 Early stage. Training runs end to end on synthetic landmark data; real data capture comes next.
+
+To try hand control right now without any training, run the MediaPipe-based
+webcam mouse prototype on your own machine: `uv run prototype/hand_mouse.py`
+(see [prototype/README.md](prototype/README.md)).

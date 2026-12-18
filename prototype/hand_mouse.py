@@ -287,7 +287,10 @@ class GestureController:
         # Two pinching hands: zoom by spreading them apart.
         if len(hands) >= 2:
             a, b = hands[0], hands[1]
-            if a.dist(THUMB_TIP, INDEX_TIP) < self.cfg.pinch_on and b.dist(THUMB_TIP, INDEX_TIP) < self.cfg.pinch_on:
+            if (
+                a.dist(THUMB_TIP, INDEX_TIP) < self.cfg.pinch_on
+                and b.dist(THUMB_TIP, INDEX_TIP) < self.cfg.pinch_on
+            ):
                 self._release()
                 d = float(np.linalg.norm(a.pinch_point - b.pinch_point))
                 if self.zoom_anchor is None:
@@ -352,7 +355,11 @@ class GestureController:
             dt = max(t - self.prev_tip[0], 1e-3)
             self.flick_speed = (rel - self.prev_tip[1]) / dt
         self.prev_tip = (t, rel)
-        if not pinched and self.flick_speed > self.cfg.flick_speed and t - self.last_flick > self.cfg.flick_cooldown:
+        if (
+            not pinched
+            and self.flick_speed > self.cfg.flick_speed
+            and t - self.last_flick > self.cfg.flick_cooldown
+        ):
             self.last_flick = t
             # Click where the cursor was just before the flick dragged it along.
             pos = self._cursor_at(t, 0.15)
@@ -398,7 +405,7 @@ def detect(landmarker, rgb: np.ndarray, timestamp_ms: int) -> list[Hand]:
     image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
     result = landmarker.detect_for_video(image, timestamp_ms)
     hands = []
-    for lms, handed in zip(result.hand_landmarks, result.handedness):
+    for lms, handed in zip(result.hand_landmarks, result.handedness, strict=True):
         pts = np.array([[lm.x, lm.y] for lm in lms])
         # The frame is mirrored before detection, so MediaPipe's handedness already
         # matches the user's real hand.
@@ -409,7 +416,9 @@ def detect(landmarker, rgb: np.ndarray, timestamp_ms: int) -> list[Hand]:
 def draw(frame: np.ndarray, hands: list[Hand], ctl: GestureController, fps: float) -> None:
     h, w = frame.shape[:2]
     m = ctl.cfg.margin
-    cv2.rectangle(frame, (int(m * w), int(m * h)), (int((1 - m) * w), int((1 - m) * h)), (80, 80, 80), 1)
+    cv2.rectangle(
+        frame, (int(m * w), int(m * h)), (int((1 - m) * w), int((1 - m) * h)), (80, 80, 80), 1
+    )
     for hand in hands:
         px = (hand.pts * [w, h]).astype(int)
         for a, b in HAND_CONNECTIONS:
@@ -427,26 +436,42 @@ def draw(frame: np.ndarray, hands: list[Hand], ctl: GestureController, fps: floa
         f"fps: {fps:.0f}",
     ]
     if hands:
-        lines.insert(2, f"pinch: {hands[0].dist(THUMB_TIP, INDEX_TIP):.2f} (press < {ctl.cfg.pinch_on})")
+        lines.insert(
+            2, f"pinch: {hands[0].dist(THUMB_TIP, INDEX_TIP):.2f} (press < {ctl.cfg.pinch_on})"
+        )
     for i, text in enumerate(lines):
         cv2.putText(frame, text, (10, 25 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
-        cv2.putText(frame, text, (10, 25 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+        cv2.putText(
+            frame, text, (10, 25 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1
+        )
 
 
 def parse_args() -> argparse.Namespace:
     d = Config()
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument("--camera", type=int, default=0, help="webcam index (default 0)")
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--height", type=int, default=720)
-    p.add_argument("--margin", type=float, default=d.margin, help="frame border to ignore, 0 to 0.4")
+    p.add_argument(
+        "--margin", type=float, default=d.margin, help="frame border to ignore, 0 to 0.4"
+    )
     p.add_argument("--pinch-on", type=float, default=d.pinch_on)
     p.add_argument("--pinch-off", type=float, default=d.pinch_off)
-    p.add_argument("--flick-speed", type=float, default=d.flick_speed, help="0 disables flick double click")
+    p.add_argument(
+        "--flick-speed", type=float, default=d.flick_speed, help="0 disables flick double click"
+    )
     p.add_argument("--scroll-gain", type=float, default=d.scroll_gain)
     p.add_argument("--zoom-gain", type=float, default=d.zoom_gain)
-    p.add_argument("--smoothing", type=float, default=d.min_cutoff, help="lower = smoother but laggier")
-    p.add_argument("--zoom-key", default="ctrl", help="key held while scrolling to zoom (use 'command' on macOS)")
+    p.add_argument(
+        "--smoothing", type=float, default=d.min_cutoff, help="lower = smoother but laggier"
+    )
+    p.add_argument(
+        "--zoom-key",
+        default="ctrl",
+        help="key held while scrolling to zoom (use 'command' on macOS)",
+    )
     p.add_argument("--enabled", action="store_true", help="start with mouse control on")
     return p.parse_args()
 
