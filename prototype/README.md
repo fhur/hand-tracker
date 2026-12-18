@@ -25,9 +25,11 @@ python prototype/hand_mouse.py
 The first run downloads the hand model (about 8 MB) to
 `~/.cache/hand-tracker/hand_landmarker.task`.
 
-A preview window opens with your hand drawn on it. Mouse control starts **off**:
-press **space** in the preview window to turn it on or off, and **q** or **esc**
-to quit. If things go wrong, push the cursor into a screen corner, which makes
+A preview window opens with your hand drawn on it. Mouse control starts **off**,
+shown by a red border and a "MOUSE CONTROL OFF" banner. Click the preview window
+so it has keyboard focus, then press **space** to turn control on (green border)
+or off again; **q** or **esc** quits. If control is on but the OS is ignoring the
+script's mouse moves, the border turns orange and a warning is printed. If things go wrong, push the cursor into a screen corner, which makes
 pyautogui abort.
 
 ## Gestures
@@ -64,9 +66,14 @@ uv run prototype/hand_mouse.py --camera 1                         # another webc
 
 ## Platform notes
 
-- **macOS**: give your terminal Camera and Accessibility permission (System
-  Settings, Privacy & Security), or the camera stays black and the cursor won't
-  move. Use `--zoom-key command` for zoom in most apps.
+- **macOS**: your terminal app (iTerm, Terminal, VS Code...) needs two
+  permissions in System Settings > Privacy & Security: **Camera**, or the preview
+  stays black, and **Accessibility**, or macOS silently ignores the mouse moves.
+  The script checks Accessibility at startup and exits with step-by-step
+  instructions if it's missing. After granting it, quit the terminal with Cmd+Q
+  and reopen it. Use `--zoom-key command` for zoom in most apps.
+- **Model download**: it uses certifi's certificates (python.org Python on macOS
+  has none by default) and falls back to `curl`.
 - **Linux**: pyautogui needs an X11 session; it can't move the mouse under
   Wayland.
 - **Windows**: should work as is.

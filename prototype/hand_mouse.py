@@ -5,6 +5,7 @@
 #     "opencv-python>=4.9",
 #     "numpy>=1.26",
 #     "pyautogui>=0.9.54",
+#     "certifi",
 # ]
 # ///
 """Webcam hand mouse: a quick prototype, no training involved.
@@ -19,9 +20,9 @@ and pyautogui drives the real mouse. Gestures:
   scroll         index + middle up, ring + pinky curled: move the hand up or down
   zoom           pinch with both hands, then spread or close them: Ctrl + scroll
 
-Keys in the preview window: SPACE turns mouse control on or off (it starts
-off), Q or ESC quits. pyautogui's fail-safe stays on: slam the cursor into a
-screen corner to abort.
+Keys in the preview window (click it first so it has focus): SPACE turns mouse
+control on or off (it starts OFF, shown by a red border), Q or ESC quits.
+pyautogui's fail-safe stays on: slam the cursor into a screen corner to abort.
 
 Run it with:  uv run prototype/hand_mouse.py
 """
@@ -29,7 +30,13 @@ Run it with:  uv run prototype/hand_mouse.py
 from __future__ import annotations
 
 import argparse
+import ctypes
 import math
+import os
+import shutil
+import ssl
+import subprocess
+import sys
 import time
 import urllib.request
 from collections import deque
@@ -172,6 +179,66 @@ class Mouse(Protocol):
     def zoom(self, clicks: int) -> None: ...
 
 
+def _terminal_app() -> str:
+    """Best guess at the app macOS will ask about: the terminal this script runs in."""
+    names = {
+        "iTerm.app": "iTerm",
+        "Apple_Terminal": "Terminal",
+        "vscode": "Visual Studio Code (or Cursor)",
+        "WezTerm": "WezTerm",
+        "ghostty": "Ghostty",
+        "WarpTerminal": "Warp",
+    }
+    prog = os.environ.get("TERM_PROGRAM", "")
+    return names.get(prog, prog or "your terminal app")
+
+
+def check_mouse_permission() -> None:
+    """On macOS, exit with a clear message unless we're allowed to control the mouse.
+
+    Without the Accessibility permission macOS silently drops every synthetic mouse
+    event: no error, the cursor just doesn't move.
+    """
+    if sys.platform != "darwin":
+        return
+    cg = ctypes.cdll.LoadLibrary(
+        "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+    )
+    allowed = None
+    try:  # macOS 10.15+: the exact permission needed to post mouse events
+        cg.CGPreflightPostEventAccess.restype = ctypes.c_bool
+        allowed = cg.CGPreflightPostEventAccess()
+    except AttributeError:
+        pass
+    if allowed is None:
+        cg.AXIsProcessTrusted.restype = ctypes.c_bool
+        allowed = cg.AXIsProcessTrusted()
+    if allowed:
+        return
+    try:  # adds the app to the list in System Settings and may show the system prompt
+        cg.CGRequestPostEventAccess.restype = ctypes.c_bool
+        cg.CGRequestPostEventAccess()
+    except AttributeError:
+        pass
+    app = _terminal_app()
+    raise SystemExit(
+        f"""
+macOS is not letting this script control the mouse, so the cursor would not move.
+
+Fix:
+  1. Open System Settings > Privacy & Security > Accessibility.
+  2. Turn on "{app}". If it is already on, select it, remove it with "-", and add it
+     again with "+" (macOS keeps a stale entry after app updates).
+  3. Quit {app} completely (Cmd+Q) and open it again; the permission only applies
+     to newly started apps.
+  4. Run this script again.
+
+(Python itself never shows up in that list when run from a terminal: macOS asks
+about the terminal app that started it.)
+"""
+    )
+
+
 class PyAutoGuiMouse:
     def __init__(self, zoom_key: str):
         import pyautogui  # imported here: it needs a real display at import time
@@ -180,6 +247,24 @@ class PyAutoGuiMouse:
         pyautogui.FAILSAFE = True
         self.g = pyautogui
         self.zoom_key = zoom_key
+        self.misses = 0  # moves in a row where the cursor did not end up where we sent it
+        self.stuck = False
+
+    def check_moved(self, x: int, y: int) -> None:
+        """Notice when the OS silently ignores our moves (e.g. a missing permission)."""
+        cx, cy = self.g.position()
+        if abs(cx - x) > 3 or abs(cy - y) > 3:
+            self.misses += 1
+        else:
+            self.misses, self.stuck = 0, False
+        if self.misses == 30 and not self.stuck:
+            self.stuck = True
+            print(
+                "WARNING: the cursor is not following the moves this script sends. "
+                "The OS is probably blocking mouse control; on macOS check "
+                "System Settings > Privacy & Security > Accessibility.",
+                file=sys.stderr,
+            )
 
     def size(self) -> tuple[int, int]:
         w, h = self.g.size()
@@ -187,6 +272,7 @@ class PyAutoGuiMouse:
 
     def move(self, x: int, y: int) -> None:
         self.g.moveTo(x, y, _pause=False)
+        self.check_moved(x, y)
 
     def down(self) -> None:
         self.g.mouseDown()
@@ -375,12 +461,40 @@ class GestureController:
 # --------------------------------------------------------------------------- #
 # Camera + landmarker loop
 # --------------------------------------------------------------------------- #
+def _download(url: str, dest: Path) -> None:
+    """Download with certifi's CA bundle, falling back to curl (which uses the OS store).
+
+    python.org builds of Python on macOS ship without CA certificates, so a plain
+    urllib download fails with CERTIFICATE_VERIFY_FAILED there.
+    """
+    try:
+        import certifi
+
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(url, context=ctx, timeout=60) as r, open(dest, "wb") as f:
+            shutil.copyfileobj(r, f)
+        return
+    except OSError as e:  # URLError and SSL errors are OSErrors
+        err = e
+    if shutil.which("curl"):
+        if subprocess.run(["curl", "-fsSL", "-o", str(dest), url]).returncode == 0:
+            return
+    raise SystemExit(
+        f"Could not download the hand model ({err}).\n"
+        f"Download it yourself and run again:\n"
+        f'  mkdir -p "{dest.parent}" && curl -fL -o "{MODEL_PATH}" {url}'
+    )
+
+
 def ensure_model(path: Path = MODEL_PATH) -> Path:
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         print(f"Downloading hand landmarker model to {path} ...")
         tmp = path.with_suffix(".part")
-        urllib.request.urlretrieve(MODEL_URL, tmp)
+        _download(MODEL_URL, tmp)
         tmp.rename(path)
     return path
 
@@ -416,6 +530,20 @@ def detect(landmarker, rgb: np.ndarray, timestamp_ms: int) -> list[Hand]:
 def draw(frame: np.ndarray, hands: list[Hand], ctl: GestureController, fps: float) -> None:
     h, w = frame.shape[:2]
     m = ctl.cfg.margin
+    stuck = getattr(ctl.mouse, "stuck", False)
+    if not ctl.enabled:
+        border, banner = (0, 0, 255), "MOUSE CONTROL OFF - press SPACE"
+    elif stuck:
+        border, banner = (0, 165, 255), "ON, BUT CURSOR NOT MOVING - check permissions"
+    else:
+        border, banner = (0, 200, 0), "MOUSE CONTROL ON - SPACE to stop"
+    cv2.rectangle(frame, (0, 0), (w - 1, h - 1), border, 12)
+    (tw, _), _ = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.9, 2)
+    scale = min(0.9, 0.9 * (w - 60) / tw)  # shrink to fit narrow frames
+    (tw, th), _ = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+    bx, by = (w - tw) // 2, h - 30
+    cv2.rectangle(frame, (bx - 10, by - th - 10), (bx + tw + 10, by + 10), border, -1)
+    cv2.putText(frame, banner, (bx, by), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 2)
     cv2.rectangle(
         frame, (int(m * w), int(m * h)), (int((1 - m) * w), int((1 - m) * h)), (80, 80, 80), 1
     )
@@ -428,16 +556,14 @@ def draw(frame: np.ndarray, hands: list[Hand], ctl: GestureController, fps: floa
         pp = (hand.pinch_point * [w, h]).astype(int)
         color = (0, 0, 255) if ctl.button_down else (255, 128, 0)
         cv2.circle(frame, tuple(pp), 8, color, 2)
-    status = "ON" if ctl.enabled else "OFF (space to enable)"
     lines = [
-        f"control: {status}",
         f"mode: {ctl.mode}",
         f"flick speed: {ctl.flick_speed:+.1f} (fires > {ctl.cfg.flick_speed})",
         f"fps: {fps:.0f}",
     ]
     if hands:
         lines.insert(
-            2, f"pinch: {hands[0].dist(THUMB_TIP, INDEX_TIP):.2f} (press < {ctl.cfg.pinch_on})"
+            1, f"pinch: {hands[0].dist(THUMB_TIP, INDEX_TIP):.2f} (press < {ctl.cfg.pinch_on})"
         )
     for i, text in enumerate(lines):
         cv2.putText(frame, text, (10, 25 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
@@ -487,6 +613,7 @@ def main() -> None:
         zoom_gain=args.zoom_gain,
         min_cutoff=args.smoothing,
     )
+    check_mouse_permission()
     ctl = GestureController(PyAutoGuiMouse(args.zoom_key), cfg, enabled=args.enabled)
 
     cap = cv2.VideoCapture(args.camera)
@@ -496,6 +623,12 @@ def main() -> None:
         raise SystemExit(f"Could not open camera {args.camera}")
 
     landmarker = make_landmarker()
+    print(
+        "Mouse control is OFF. Click the preview window, then press SPACE to turn it on "
+        "(SPACE again to turn it off, Q to quit)."
+        if not ctl.enabled
+        else "Mouse control is ON. SPACE in the preview window turns it off, Q quits."
+    )
     t0 = time.monotonic()
     last_ts = -1
     fps = 0.0
@@ -522,6 +655,7 @@ def main() -> None:
                 break
             if key == ord(" "):
                 ctl.set_enabled(not ctl.enabled)
+                print(f"Mouse control {'ON' if ctl.enabled else 'OFF'}")
     finally:
         ctl.set_enabled(False)
         landmarker.close()
